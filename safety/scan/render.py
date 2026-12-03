@@ -43,6 +43,141 @@ if TYPE_CHECKING:
 LOG = logging.getLogger(__name__)
 
 
+def print_scope_basis_section(
+    console: Console,
+    basis: Dict[str, Any],
+    selected_scope: Optional[Any] = None,
+) -> None:
+    """
+    Print the dependency-layer classification basis to the console.
+
+    The section makes the pruning decision auditable: every package is shown
+    with the layer it belongs to and the reason for that classification.
+    """
+    files = basis.get("files", []) if basis else []
+    if not files:
+        return
+
+    from safety.scan.dependency_scope import DependencyScope
+
+    console.print()
+    console.print("[bold]Dependency scope classification[/bold]")
+
+    if selected_scope is None or selected_scope == "all":
+        scope_label = "all (direct and transitive reported together)"
+    else:
+        label = (
+            selected_scope.value
+            if isinstance(selected_scope, DependencyScope)
+            else str(selected_scope)
+        )
+        scope_label = f"pruned to {label}"
+    console.print(f"Report scope: [bold]{scope_label}[/bold]")
+
+    for file_basis in files:
+        location = file_basis.get("location", "")
+        direct = file_basis.get("direct_dependencies", 0)
+        transitive = file_basis.get("transitive_dependencies", 0)
+        console.print()
+        console.print(
+            f"[file_title]{location}[/file_title] "
+            f"([bold]{direct}[/bold] direct, [bold]{transitive}[/bold] transitive)"
+        )
+
+        packages = file_basis.get("packages", {})
+        for package_name, info in packages.items():
+            scope = info.get("scope", "")
+            reason = info.get("reason", "")
+            tag = "direct" if scope == "direct" else "transitive"
+            tag_style = "green" if scope == "direct" else "yellow"
+            console.print(
+                Padding(
+                    f"[{tag_style}]{tag:>10}[/{tag_style}]  "
+                    f"[dep_name]{package_name}[/dep_name] - {reason}",
+                    (0, 0, 0, 1),
+                )
+            )
+
+
+def print_scope_summary_section(
+    console: Console,
+    selected_scope: Any,
+    prune_summary: Dict[str, int],
+) -> None:
+    """
+    Print a short notice listing how many findings were categorized away by
+    the layer pruning, making clear no finding was lost.
+    """
+    if selected_scope is None:
+        return
+
+    hidden = prune_summary.get("hidden", 0)
+    shown = prune_summary.get("shown", 0)
+    label = (
+        selected_scope.value
+        if hasattr(selected_scope, "value")
+        else str(selected_scope)
+    )
+
+    console.print()
+    console.print(
+        f"[bold]Dependency scope filter:[/bold] showing [bold]{shown}[/bold] "
+        f"{label} finding(s); [bold]{hidden}[/bold] finding(s) from the other "
+        "layer are categorized in the JSON report under "
+        "[bold]dependency_scope.hidden_vulnerabilities[/bold] and were not dropped."
+    )
+
+
+def _vulnerability_scope_entry(vulnerability: Vulnerability) -> Dict[str, Any]:
+    return {
+        "id": vulnerability.vulnerability_id,
+        "package": vulnerability.package_name,
+        "scope": getattr(vulnerability, "dependency_scope", None),
+        "reason": getattr(vulnerability, "dependency_scope_reason", None),
+        "sources": list(getattr(vulnerability, "dependency_scope_sources", []) or []),
+        "ignored": vulnerability.ignored,
+        "analyzed_requirement": vulnerability.analyzed_requirement,
+    }
+
+
+def render_scan_json(report: Any) -> str:
+    """
+    Serialize a scan report to the v3.0 JSON schema and attach the
+    dependency-layer block.
+
+    The attached ``dependency_scope`` key contains:
+      * ``selected``: the active layer filter (all/direct/transitive)
+      * ``basis``: the per-file/per-package classification rationale
+      * ``summary``: shown/hidden vulnerability counts
+      * ``hidden_vulnerabilities``: every finding categorized out of the
+        pruned view, proving no transitive/direct issue was dropped.
+    """
+    payload = json.loads(report.as_v30().json())
+
+    scope_data = getattr(report, "dependency_scope", None)
+    if not scope_data:
+        return json.dumps(payload)
+
+    hidden_entries: List[Dict[str, Any]] = []
+    for project in getattr(report, "projects", []) or []:
+        for file_model in getattr(project, "files", []) or []:
+            for vulnerability in (
+                getattr(file_model, "hidden_vulnerabilities", []) or []
+            ):
+                entry = _vulnerability_scope_entry(vulnerability)
+                entry["file"] = str(file_model.location)
+                hidden_entries.append(entry)
+
+    payload["dependency_scope"] = {
+        "selected": scope_data.get("selected", "all"),
+        "summary": scope_data.get("summary", {"shown": 0, "hidden": 0}),
+        "basis": scope_data.get("basis", {}),
+        "hidden_vulnerabilities": hidden_entries,
+    }
+
+    return json.dumps(payload)
+
+
 def render_header(targets: List[Path], is_system_scan: bool) -> Text:
     """
     Render the header text for the scan.

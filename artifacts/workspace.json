@@ -1,0 +1,17 @@
+{
+  "root": "/home/dev/feedback/uid65640",
+  "B": "/home/dev/feedback/uid65640",
+  "sha": "603b56e6519a96a52e269ba64eae240f692f8b0a",
+  "wslDistro": "Ubuntu-26.04",
+  "source": {
+    "owner": "pyupio",
+    "repo": "safety",
+    "sha": "603b56e6519a96a52e269ba64eae240f692f8b0a"
+  },
+  "fork": {
+    "owner": "RobertaWilde",
+    "repo": "safety",
+    "cloneUrl": "https://github.com/RobertaWilde/safety.git"
+  },
+  "at": "2026-12-02T23:42:26.351Z"
+}

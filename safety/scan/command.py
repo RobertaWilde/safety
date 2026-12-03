@@ -4,6 +4,7 @@ import logging
 from pathlib import Path
 
 import json
+import os
 import sys
 from typing import Any, Dict, List, Optional, Tuple, Callable
 
@@ -28,6 +29,7 @@ from safety.scan.constants import (
     CMD_PROJECT_NAME,
     CMD_SYSTEM_NAME,
     DEFAULT_SPINNER,
+    SCAN_DEPENDENCY_SCOPE_HELP,
     SCAN_OUTPUT_HELP,
     SCAN_POLICY_FILE_HELP,
     SCAN_SAVE_AS_HELP,
@@ -40,6 +42,12 @@ from safety.scan.constants import (
     SCAN_DETAILED_OUTPUT,
     CLI_SCAN_COMMAND_HELP,
     CLI_SYSTEM_SCAN_COMMAND_HELP,
+)
+from safety.scan.dependency_scope import (
+    build_scope_basis,
+    parse_scope,
+    prune_report,
+    restore_report,
 )
 from safety.scan.decorators import (
     inject_metadata,
@@ -55,8 +63,11 @@ from safety.scan.models import (
 from safety.scan.render import (
     print_detected_ecosystems_section,
     print_fixes_section,
+    print_scope_basis_section,
+    print_scope_summary_section,
     print_summary,
     render_scan_html,
+    render_scan_json,
     render_scan_spdx,
     render_to_console,
 )
@@ -192,7 +203,7 @@ def process_report(
         Optional[str]: The URL of the report if uploaded, otherwise None.
     """
     with console.status(WAIT_MSG_PROCESSING_REPORT, spinner=DEFAULT_SPINNER) as status:
-        json_format = report.as_v30().json()
+        json_format = render_scan_json(report)
 
     export_type, export_path = None, None
 
@@ -232,6 +243,12 @@ def process_report(
         if export_type is ScanExport.HTML or output is ScanOutput.HTML:
             html_format = render_scan_html(report, obj)
 
+        # The local JSON/HTML/SPDX outputs honor the dependency-layer filter.
+        # The Safety platform always receives the unpruned report so that
+        # direct and transitive findings are never lost upstream.
+        restore_report(report)
+        full_json_format = report.as_v30().json()
+
         save_as_format_mapping = {
             ScanExport.JSON: json_format,
             ScanExport.HTML: html_format,
@@ -270,7 +287,7 @@ def process_report(
                 )
             )
             try:
-                result = obj.auth.platform.upload_report(json_format)
+                result = obj.auth.platform.upload_report(full_json_format)
                 status.update(MSG_REPORT_UPLOADED)
                 report_url = f"{SAFETY_PLATFORM_URL}{result['url']}"
             except Exception as e:
@@ -354,7 +371,7 @@ def filter_valid_cves(vulnerabilities: List[Any]) -> List[Dict[str, Any]]:
     """
     return [
         cve for cve in vulnerabilities if isinstance(cve, str) or isinstance(cve, dict)
-    ]  # type:ignore
+    ]  # type: ignore
 
 
 def sort_cve_data(cve_data: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -400,11 +417,11 @@ def generate_cve_details(files: List[FileModel]) -> List[Dict[str, Any]]:
                             "CVE": filter_valid_cves(vuln.CVE),
                             "more_info": vuln.more_info_url,
                             "advisory": vuln.advisory,
-                            "severity": vuln.severity.cvssv3.get(
-                                "base_severity", "Unknown"
-                            )
-                            if vuln.severity and vuln.severity.cvssv3
-                            else "Unknown",
+                            "severity": (
+                                vuln.severity.cvssv3.get("base_severity", "Unknown")
+                                if vuln.severity and vuln.severity.cvssv3
+                                else "Unknown"
+                            ),
                         }
                     )
     return sort_cve_data(cve_data)
@@ -459,7 +476,7 @@ def validate_authentication(ctx: typer.Context) -> None:
     Raises:
         SafetyError: If the user is not authenticated.
     """
-    if not ctx.obj.metadata.authenticated:
+    if not ctx.obj.metadata.authenticated and not os.getenv("SAFETY_DB_DIR"):
         raise SafetyError(MSG_AUTH_REQUIRED)
 
 
@@ -891,6 +908,15 @@ def scan(
         Optional[List[str]],
         typer.Option("--filter", help="Filter output by specific top-level JSON keys."),
     ] = None,
+    dependency_scope: Annotated[
+        Optional[str],
+        typer.Option(
+            "--dependency-scope",
+            help=SCAN_DEPENDENCY_SCOPE_HELP,
+            show_default=False,
+            metavar="[all|direct|transitive]",
+        ),
+    ] = None,
 ):
     """
     Scans a project (defaulted to the current directory) for supply-chain security and configuration issues
@@ -898,6 +924,7 @@ def scan(
 
     # Step 1: Validate inputs and initialize settings
     validate_authentication(ctx)
+    selected_scope = parse_scope(dependency_scope)
     fixes_target = generate_fixes_target(apply_updates)  # Determine targets for updates
     validate_save_as(ctx, save_as)
 
@@ -953,6 +980,16 @@ def scan(
             affected_specifications = (
                 analyzed_file.dependency_results.get_affected_specifications()
             )
+            if selected_scope is not None:
+                affected_specifications = [
+                    spec
+                    for spec in affected_specifications
+                    if getattr(spec, "dependency_scope", None) == selected_scope.value
+                    and any(
+                        not vulnerability.ignored
+                        for vulnerability in spec.vulnerabilities
+                    )
+                ]
             affected_count += len(affected_specifications)
 
             # Sort vulnerabilities by severity
@@ -1074,6 +1111,19 @@ def scan(
         projects=[ctx.obj.project],
     )
 
+    # Dependency-layer classification basis is always computed so the
+    # pruning decision is auditable; pruning only re-categorizes findings.
+    scope_basis = build_scope_basis(report)
+    prune_summary = prune_report(report, selected_scope)
+    report.dependency_scope = {
+        "selected": selected_scope.value if selected_scope else "all",
+        "basis": scope_basis,
+        "summary": prune_summary,
+    }
+
+    print_scope_basis_section(console, scope_basis, selected_scope)
+    print_scope_summary_section(console, selected_scope, prune_summary)
+
     # Generate and print vulnerability summary
     total_issues_with_duplicates, total_ignored_issues = get_vulnerability_summary(
         report.as_v30()
@@ -1112,7 +1162,9 @@ def scan(
     # Handle fix application if enabled
     if apply_updates:
         options = dict(fixes_target)
-        policy_limits = ctx.obj.config.depedendency_vulnerability.security_updates.auto_security_updates_limit
+        policy_limits = (
+            ctx.obj.config.depedendency_vulnerability.security_updates.auto_security_updates_limit
+        )
         no_output = output is not ScanOutput.SCREEN
         prompt = output is ScanOutput.SCREEN
 

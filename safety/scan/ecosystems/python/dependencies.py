@@ -14,6 +14,42 @@ from packaging.specifiers import SpecifierSet
 from packaging.version import Version, parse as parse_version
 from packaging.utils import canonicalize_name
 
+from safety.scan.dependency_scope import (
+    DependencyScope,
+    ScopeReport,
+    build_env_reverse_dependencies,
+    classify_dependency_file,
+    lock_root_packages,
+)
+
+
+def attach_scope(
+    dependency: PythonDependency, scope_report: ScopeReport
+) -> PythonDependency:
+    """
+    Attach the resolved dependency layer to a dependency and its specifications.
+
+    ``safety-schemas`` models are external pydantic dataclasses, so the
+    classification is stored as plain runtime attributes instead of new
+    schema fields.
+    """
+    classification = scope_report.get(dependency.name)
+    scope = classification.scope if classification else DependencyScope.TRANSITIVE
+    reason = classification.reason if classification else ""
+    sources = classification.sources if classification else []
+
+    setattr(dependency, "dependency_scope", scope.value)
+    setattr(dependency, "dependency_scope_reason", reason)
+    setattr(dependency, "dependency_scope_sources", list(sources))
+    setattr(dependency, "scope_report", scope_report)
+
+    for specification in dependency.specifications:
+        setattr(specification, "dependency_scope", scope.value)
+        setattr(specification, "dependency_scope_reason", reason)
+        setattr(specification, "dependency_scope_sources", list(sources))
+
+    return dependency
+
 
 def get_closest_ver(
     versions: List[str], version: Optional[str], spec: SpecifierSet
@@ -182,6 +218,12 @@ def read_requirements(
     content = fh.read()
     dependency_file = parse(content, path=path, resolve=resolve, file_type=file_type)
 
+    scope_report = classify_dependency_file(
+        dependency_file,
+        dependency_file.resolved_dependencies,
+        is_lock_file=False,
+    )
+
     reqs_pkg = defaultdict(list)
 
     for req in dependency_file.resolved_dependencies:
@@ -193,7 +235,7 @@ def read_requirements(
         )
         version = find_version(specifications)
 
-        yield PythonDependency(
+        dependency = PythonDependency(
             name=pkg,
             version=version,
             specifications=specifications,
@@ -205,6 +247,8 @@ def read_requirements(
             latest_version_without_known_vulnerabilities=None,
             more_info_url=None,
         )
+        attach_scope(dependency, scope_report)
+        yield dependency
 
 
 def read_dependencies(
@@ -227,6 +271,29 @@ def read_dependencies(
     content = fh.read()
     dependency_file = parse(content, path=path, resolve=resolve)
 
+    if str(path).endswith(filetypes.poetry_lock):
+        file_type = filetypes.poetry_lock
+    elif str(path).endswith(filetypes.pipfile_lock):
+        file_type = filetypes.pipfile_lock
+    elif str(path).endswith(filetypes.pyproject_toml):
+        file_type = filetypes.pyproject_toml
+    else:
+        file_type = filetypes.requirements_txt
+
+    is_lock_file = file_type in (filetypes.pipfile_lock, filetypes.poetry_lock)
+    lock_root_names: set = set()
+    lock_parents: dict = {}
+    if is_lock_file:
+        lock_root_names, lock_parents = lock_root_packages(file_type, content, path)
+    scope_report = classify_dependency_file(
+        dependency_file,
+        dependency_file.resolved_dependencies,
+        is_lock_file=is_lock_file,
+        is_pyproject=file_type == filetypes.pyproject_toml,
+        lock_root_names=lock_root_names,
+        lock_parents=lock_parents,
+    )
+
     reqs_pkg = defaultdict(list)
 
     for req in dependency_file.resolved_dependencies:
@@ -238,7 +305,7 @@ def read_dependencies(
         )
         version = find_version(specifications)
 
-        yield PythonDependency(
+        dependency = PythonDependency(
             name=pkg,
             version=version,
             specifications=specifications,
@@ -250,6 +317,8 @@ def read_dependencies(
             latest_version_without_known_vulnerabilities=None,
             more_info_url=None,
         )
+        attach_scope(dependency, scope_report)
+        yield dependency
 
 
 def read_virtual_environment_dependencies(
@@ -281,7 +350,11 @@ def read_virtual_environment_dependencies(
         # Unable to find packages for foo env
         return
 
+    reverse_dependencies = build_env_reverse_dependencies(site_pkgs_path)
+
     dep_paths = site_pkgs_path.glob("*/METADATA")
+
+    env_dependencies = []
 
     for path in dep_paths:
         if not path.is_file():
@@ -292,7 +365,7 @@ def read_virtual_environment_dependencies(
             "-"
         )
 
-        yield PythonDependency(
+        dependency = PythonDependency(
             name=dep_name,
             version=dep_version,
             specifications=[
@@ -305,6 +378,37 @@ def read_virtual_environment_dependencies(
             latest_version_without_known_vulnerabilities=None,
             more_info_url=None,
         )
+        env_dependencies.append(dependency)
+
+    if not env_dependencies:
+        return []
+
+    class _EnvDependencyMarker:
+        """Minimal dparse-like object carrying the parsed package name."""
+
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.line = name
+
+    parsed_dependencies = [
+        _EnvDependencyMarker(dependency.name) for dependency in env_dependencies
+    ]
+
+    class _EnvDependencyFile:
+        dependencies = parsed_dependencies
+        resolved_files = []
+
+    scope_report = classify_dependency_file(
+        _EnvDependencyFile(),
+        parsed_dependencies,
+        is_lock_file=False,
+        reverse_dependencies=reverse_dependencies,
+    )
+
+    for dependency in env_dependencies:
+        attach_scope(dependency, scope_report)
+
+    return env_dependencies
 
 
 def get_dependencies(f: InspectableFile) -> List[PythonDependency]:

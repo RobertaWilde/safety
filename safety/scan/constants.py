@@ -117,6 +117,19 @@ SCAN_DETAILED_OUTPUT = (
     "Enable a verbose scan report for detailed insights (only for screen output)\n\n"
     "[bold]Example: safety scan --detailed-output[/bold]"
 )
+
+SCAN_DEPENDENCY_SCOPE_HELP = (
+    "Prune the report to a dependency layer. Direct and transitive "
+    "dependencies are always classified separately; this option only "
+    "controls which layer is shown, no finding is dropped.\n\n"
+    "[bold]all[/bold] (default): report both layers together\n"
+    "[bold]direct[/bold]: show only findings in directly declared dependencies\n"
+    "[bold]transitive[/bold]: show only findings pulled in through referenced "
+    "files or lock files\n\n"
+    "The classification basis (why every package is direct or transitive) is "
+    "printed and included in JSON reports.\n\n"
+    "[bold]Example: safety scan --dependency-scope direct[/bold]"
+)
 SCAN_APPLY_FIXES = (
     "[bold]Update packages listed in requirements.txt files to secure versions where possible[/bold]\n\n"
     "[nhc]Currently supports: requirements.txt files[/nhc]\n\n"

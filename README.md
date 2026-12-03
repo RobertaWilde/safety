@@ -75,6 +75,28 @@ Leveraging the industry's most comprehensive database of vulnerabilities and mal
 - `safety system-scan`: Discover supply-chain assets on your development machine — AI assistants (e.g. Claude Code, Claude Desktop), dependencies, runtimes, environments, and developer tools. Available as part of the Safety commercial product — see [https://getsafety.com/](https://getsafety.com/).
 - `safety scan --apply-fixes`: Update vulnerable dependencies.
 
+### Dependency-layer scoping
+
+Safety classifies every scanned package as either a **direct** dependency
+(declared in the project itself) or a **transitive** dependency (pulled in
+through a referenced requirements file, a lock file, or another installed
+package). The classification — including the reason for each decision — is
+printed on screen and included in JSON reports under the
+`dependency_scope` key.
+
+- `safety scan`: default behavior, both layers are reported together.
+- `safety scan --dependency-scope direct`: report only findings in directly
+  declared dependencies.
+- `safety scan --dependency-scope transitive`: report only findings in
+  transitive dependencies.
+- `safety scan --dependency-scope all`: explicitly request the default
+  combined report.
+
+Pruning never drops a finding: vulnerabilities from the hidden layer are
+re-categorized under `dependency_scope.hidden_vulnerabilities` in JSON
+exports, and the console summary states how many findings were categorized
+away.
+
 # Service-Level Agreement (SLA)
 
 We are committed to maintaining a high level of responsiveness and transparency in managing issues reported in our codebases. This SLA outlines our policies and procedures for handling issues to ensure timely resolutions and effective communication with our community.

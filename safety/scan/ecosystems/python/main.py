@@ -40,7 +40,6 @@ from packaging.version import parse as parse_version
 from packaging.utils import canonicalize_name
 from packaging.specifiers import SpecifierSet
 
-
 LOG = logging.getLogger(__name__)
 
 
@@ -234,7 +233,7 @@ def get_vulnerability(
         )
         ignore_code = ignore_vulns[vuln_id].code.value
 
-    return Vulnerability(
+    vulnerability = Vulnerability(
         vulnerability_id=vuln_id,
         package_name=name,
         ignored=ignored,
@@ -258,6 +257,18 @@ def get_vulnerability(
         affected_versions=data.get("affected_versions", []),
         more_info_url=more_info_url,
     )
+
+    # The dependency layer (direct/transitive) is resolved locally from the
+    # parsed dependency tree; mirror it onto the finding so reports can be
+    # pruned by layer without losing the database-provided is_transitive flag.
+    vulnerability.dependency_scope = getattr(affected, "dependency_scope", None)
+    vulnerability.dependency_scope_reason = getattr(
+        affected, "dependency_scope_reason", None
+    )
+    vulnerability.dependency_scope_sources = list(
+        getattr(affected, "dependency_scope_sources", []) or []
+    )
+    return vulnerability
 
 
 class PythonFile(InspectableFile, Remediable):
